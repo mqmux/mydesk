@@ -273,7 +273,15 @@ func (s *controllerSession) screenPictureReady(generation uint64) {
 		s.monitorPending.Store(false)
 		s.setMonitorNotice("")
 	}
-	s.enqueue(message{Type: "screen-ready", ScreenGeneration: generation})
+	s.notifyScreenReady()
+}
+
+// The host blocks input until this acknowledgement. A temporarily full
+// command queue must not leave a restored or static JPEG desktop unusable.
+func (s *controllerSession) notifyScreenReady() {
+	if !s.enqueue(message{Type: "screen-ready", ScreenGeneration: s.readyScreen.Load()}) {
+		s.retryReady.Store(true)
+	}
 }
 
 type desktopResize struct {
@@ -317,6 +325,7 @@ func (v *viewer) applyPendingDesktop() {
 		return
 	}
 	v.pendingDesktop = nil
+	sameSize := r.width == v.width && r.height == v.height
 	old := v.frames.latest
 	v.frames.latest = nil
 	if old != nil && old.readers == 0 {
@@ -328,6 +337,15 @@ func (v *viewer) applyPendingDesktop() {
 	v.baseRevision++
 	v.mu.Unlock()
 	v.pipeline.resetCadence()
+	v.remoteCursorKnown.Store(false)
+	v.renderSeeded = false
+	if sameSize {
+		// No need to recreate the swap chain, shaders or scaling resources.
+		// The first new snapshot replaces the base and the complete mask;
+		// old images and pending patches were discarded above.
+		close(r.done)
+		return
+	}
 	if v.gpu != nil {
 		v.gpu.close()
 		v.gpu = nil
@@ -336,14 +354,13 @@ func (v *viewer) applyPendingDesktop() {
 		v.renderer.close()
 		v.renderer = nil
 	}
-	v.gpuTried, v.renderSeeded = false, false
+	v.gpuTried = false
 	v.sharp = sharpDisplay{}
 	v.cpuOverlay = displayOverlay{}
 	v.compatPixels = nil
 	// Renderer initialization on the next frame rediscovers compatibility;
 	// do not accidentally force the new H.264 screen down the BGRA path.
 	v.compatibility.Store(false)
-	v.remoteCursorKnown.Store(false)
 	if v.hwnd != 0 {
 		ucall("InvalidateRect", v.hwnd, 0, 1)
 	}

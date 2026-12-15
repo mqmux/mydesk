@@ -43,8 +43,11 @@ func (t *refineTiles) observe(pixels []byte, now time.Time) []image.Rectangle {
 	rects := changedJPEGRects(pixels, t.previous, t.width, t.height)
 	for _, r := range rects {
 		t.visit(r, func(i int) { t.changed[i] = now; t.valid[i] = false })
+		for y := r.Min.Y; y < r.Max.Y; y++ {
+			a, b := (y*t.width+r.Min.X)*4, (y*t.width+r.Max.X)*4
+			copy(t.previous[a:b], pixels[a:b])
+		}
 	}
-	copy(t.previous, pixels)
 	return rects
 }
 func tileMaskRects(mask []bool, w, h int) []image.Rectangle {
@@ -316,6 +319,7 @@ func (o *refineOverlay) patch(r image.Rectangle, pixels []byte) bool {
 	if pixels != nil {
 		applyJPEGPatches(o.pixels, o.width, []jpegPatch{{rect: r, pixels: pixels}})
 	}
+	before := o.count
 	t := refineTiles{width: o.width}
 	t.visit(r, func(i int) {
 		valid := pixels != nil
@@ -327,10 +331,11 @@ func (o *refineOverlay) patch(r image.Rectangle, pixels []byte) bool {
 			}
 			o.valid[i] = valid
 		}
-		if pixels != nil {
-			o.pixelDirty[i] = true
-		}
+		o.pixelDirty[i] = valid
 	})
+	if pixels == nil && before == o.count {
+		return true // Already cleared by local motion or an earlier notification.
+	}
 	o.maskDirty = true
 	o.revision++
 	return true

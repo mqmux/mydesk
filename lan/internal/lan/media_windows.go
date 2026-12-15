@@ -114,7 +114,7 @@ func profileArgs(c videoConfig, encoder, capture string) []string {
 		a = append(a, "-re", "-readrate_initial_burst", "0.001", "-readrate_catchup", "1", "-f", "lavfi", "-i", fmt.Sprintf("testsrc2=size=%dx%d:rate=%d", c.area.width, c.area.height, c.fps))
 	case "ddagrab":
 		// Continuous cadence is intentional, including an unchanged desktop.
-		// Minimize only gates painting/repair work, never the encoder clock.
+		// A long minimize can stop this process, never change its cadence.
 		a = append(a, "-f", "lavfi", "-i", fmt.Sprintf("ddagrab=output_idx=%d:framerate=%d:draw_mouse=%d:dup_frames=1", c.monitor, c.fps, cursor))
 		if encoder == "libx264" || encoder == "h264_qsv" {
 			a = append(a, "-vf", "hwdownload,format=bgra,format=nv12")

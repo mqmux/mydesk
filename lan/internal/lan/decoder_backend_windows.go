@@ -11,7 +11,7 @@ import (
 
 type decoderBackendKey struct{}
 
-const controllerBuildVersion = "4.21-cursor-policy"
+const controllerBuildVersion = buildVersion
 
 type pictureDecoder interface {
 	writeFrame([]byte) error

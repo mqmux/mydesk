@@ -16,6 +16,11 @@ func copyNV12Rows(dst, src []byte, w, h, stride, storageH int) error {
 	if len(dst) != pixelNV12.size(w, h) || len(dst) == 0 || stride < w || stride > 32768 || storageH < h || storageH > 16384 || storageH%2 != 0 || len(src) < stride*storageH*3/2 {
 		return errors.New("invalid native NV12 layout")
 	}
+	if stride == w {
+		copy(dst[:w*h], src[:w*h])
+		copy(dst[w*h:], src[w*storageH:w*storageH+w*h/2])
+		return nil
+	}
 	for y := 0; y < h; y++ {
 		copy(dst[y*w:(y+1)*w], src[y*stride:y*stride+w])
 	}

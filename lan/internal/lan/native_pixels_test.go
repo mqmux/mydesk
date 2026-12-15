@@ -46,6 +46,18 @@ func TestNativeNV12StrideCropAndBounds(t *testing.T) {
 	}
 }
 
+func TestNativeNV12ContiguousCrop(t *testing.T) {
+	const w, h, storageH = 128, 66, 80
+	src := bytes.Repeat([]byte{0xcc}, w*storageH*3/2)
+	dst := make([]byte, pixelNV12.size(w, h))
+	want := solidNV12(w, h, 46, 86, 96)
+	copy(src, want[:w*h])
+	copy(src[w*storageH:], want[w*h:])
+	if err := copyNV12Rows(dst, src, w, h, w, storageH); err != nil || !bytes.Equal(dst, want) {
+		t.Fatal("tightly packed NV12 crop", err)
+	}
+}
+
 func TestNativeColourNormalizerContract(t *testing.T) {
 	for _, c := range []h264Color{{matrix: 6}, {matrix: 6, full: true}, {matrix: 1}, {matrix: 1, full: true}} {
 		b := bytes.Repeat([]byte{128}, 128*64*3/2)

@@ -11,15 +11,13 @@ type overlayUpdate struct {
 
 func (o *refineOverlay) snapshot(full bool) overlayUpdate {
 	u := overlayUpdate{revision: o.revision}
-	if len(o.valid) == 0 {
+	if len(o.valid) == 0 || (!full && !o.maskDirty) {
 		return u
 	}
-	if full || o.maskDirty {
-		u.mask = make([]byte, len(o.valid))
-		for i, valid := range o.valid {
-			if valid {
-				u.mask[i] = 255
-			}
+	u.mask = make([]byte, len(o.valid))
+	for i, valid := range o.valid {
+		if valid {
+			u.mask[i] = 255
 		}
 	}
 	dirty := o.pixelDirty

@@ -35,6 +35,9 @@ func (v *viewer) handleF9(down bool, now time.Time) {
 	v.f9Fired = false
 }
 func (v *viewer) tickControls(now time.Time) {
+	if v.minimized.Load() {
+		return
+	}
 	foreground, _, _ := ucall("GetForegroundWindow")
 	if foreground != v.hwnd {
 		v.f9Held = false
@@ -81,6 +84,7 @@ func (v *viewer) showHUD(show bool) {
 	flag := uintptr(0)
 	if show {
 		v.resetRemoteInput()
+		v.layoutHUD()
 		flag = 4
 	}
 	ucall("ShowWindow", v.hud, flag)

@@ -49,13 +49,14 @@ type hostSession struct {
 	cache                                          map[uint64]cachedFrame
 	cacheBytes                                     int
 	tcp                                            atomic.Bool
+	videoBusy                                      atomic.Bool
 	profile                                        encoderProfile
 	cfg                                            videoConfig
 	restart                                        chan struct{}
 	recovery                                       encoderRecovery
 	frameID, epoch, sent, bytes                    atomic.Uint64
 	input                                          *inputState
-	refineClear                                    atomic.Uint64
+	lastDragOrWheel                                atomic.Int64
 	bitrate                                        atomic.Int64
 	auxActive                                      atomic.Int64
 	clipOnce                                       sync.Once
@@ -71,6 +72,8 @@ type hostSession struct {
 	screenList                                     func(videoConfig) []videoConfig // deterministic test displays
 	capturePreference                              string
 	warmIdle                                       bool
+	canPause                                       bool
+	videoPaused                                    atomic.Bool
 	minimized                                      atomic.Bool
 	refineWake                                     chan struct{}
 	refineResumes                                  atomic.Uint64
@@ -282,6 +285,7 @@ func (h *host) accept(parent context.Context, c *tls.Conn, refine bool) {
 	s.cfg.hideCursor = true
 	s.screenSwitch = hasFeature(m.Features, screenSwitchFeature)
 	s.warmIdle = backgroundFeatureFor(m.Features) != ""
+	s.canPause = s.warmIdle && s.screenSwitch && hasFeature(m.Features, pauseVideoFeature)
 	if h.directories != nil && hasFeature(m.Features, directoryFeature) {
 		s.directories = h.directories
 	}
@@ -364,6 +368,9 @@ func (h *host) accept(parent context.Context, c *tls.Conn, refine bool) {
 	if s.warmIdle {
 		reply.Features = append(reply.Features, backgroundFeatureFor(m.Features))
 	}
+	if s.canPause {
+		reply.Features = append(reply.Features, pauseVideoFeature)
+	}
 	if s.directories != nil {
 		reply.Features = append(reply.Features, directoryFeature)
 	}
@@ -421,9 +428,7 @@ func (h *host) accept(parent context.Context, c *tls.Conn, refine bool) {
 				}
 			}
 		case "viewer-state":
-			if s.warmIdle && m.Minimized != nil {
-				s.setViewerMinimized(*m.Minimized)
-			}
+			s.applyViewerState(m)
 		case "monitor-next":
 			if s.screenSwitch {
 				s.nextMonitor()
@@ -476,7 +481,6 @@ func (h *host) accept(parent context.Context, c *tls.Conn, refine bool) {
 				s.clipboardGate.Unlock()
 			}
 			if m.CursorEnabled != nil && s.cursorHidden.Swap(!*m.CursorEnabled) != !*m.CursorEnabled {
-				s.refineClear.Add(1)
 				s.requestRestart()
 			}
 		}
@@ -561,6 +565,16 @@ func (s *hostSession) stream() {
 	initial, _, _ := s.screenConfig()
 	dynamicDisplay := s.screenSwitch && (s.screenList != nil || initial.source == "desktop")
 	for s.ctx.Err() == nil {
+		// A paused viewer keeps its authenticated session and auxiliary
+		// channels. No capture, encode or video polling until a state change.
+		if s.videoPaused.Load() {
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-s.restart:
+				continue
+			}
+		}
 		if dynamicDisplay {
 			// Capture can fail before the periodic OS poll notices a mode change.
 			// Re-resolve before retrying, rather than restarting stale dimensions.
@@ -569,6 +583,10 @@ func (s *hostSession) stream() {
 		epoch := s.epoch.Add(1)
 		generation := s.recovery.begin(epoch)
 		cfg, profile, screenGeneration := s.screenConfig()
+		if s.videoPaused.Load() {
+			s.recovery.retire(epoch)
+			continue
+		}
 		cfg.hideCursor = s.cursorHidden.Load()
 		cfg.bitrate = int(s.bitrate.Load())
 		if s.screenSwitch {
@@ -677,7 +695,7 @@ func (s *hostSession) sendFrames(frames <-chan videoFrame) error {
 		if !ok {
 			return nil
 		}
-		if f.epoch != s.epoch.Load() {
+		if f.epoch != s.epoch.Load() || s.videoPaused.Load() {
 			continue
 		}
 		age := time.Since(f.at)
@@ -689,7 +707,10 @@ func (s *hostSession) sendFrames(frames <-chan videoFrame) error {
 		}
 		started := time.Now()
 		if s.tcp.Load() {
-			if err := s.video.send(message{Type: "video", Frame: f.id, Epoch: f.epoch, Codec: f.codec, Key: f.key}, f.data); err != nil {
+			s.videoBusy.Store(true)
+			err := s.video.send(message{Type: "video", Frame: f.id, Epoch: f.epoch, Codec: f.codec, Key: f.key}, f.data)
+			s.videoBusy.Store(false)
+			if err != nil {
 				return err
 			}
 		} else {
@@ -703,7 +724,7 @@ func (s *hostSession) sendFrames(frames <-chan videoFrame) error {
 					delete(s.cache, id)
 				}
 			}
-			if s.cacheBytes+len(f.data) < 16<<20 {
+			if !s.videoPaused.Load() && s.cacheBytes+len(f.data) < 16<<20 {
 				s.cache[f.id] = cachedFrame{packets: packets, at: now, bytes: len(f.data)}
 				s.cacheBytes += len(f.data)
 			}
@@ -772,6 +793,10 @@ func (s *hostSession) stats() {
 			return
 		case <-tick.C:
 			n, b := s.sent.Load(), s.bytes.Load()
+			if s.videoPaused.Load() {
+				frames, bytes = n, b
+				continue
+			}
 			transport := "udp"
 			if s.tcp.Load() {
 				transport = "tcp"

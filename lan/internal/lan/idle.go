@@ -30,14 +30,23 @@ func (a *udpActivity) keepalive(sent uint64, now time.Time) {
 	}
 }
 
+func (a *udpActivity) paused(now time.Time) {
+	a.lastPacket = now
+	a.sent = a.video
+	a.waiting = time.Time{}
+}
+
 func (a *udpActivity) stalled(now time.Time) bool {
 	return (!a.lastPacket.IsZero() && now.Sub(a.lastPacket) > 2*time.Second) ||
 		(!a.waiting.IsZero() && now.Sub(a.waiting) > 2*time.Second)
 }
 
 func udpReadInterval(partial, minimized bool) time.Duration {
-	if partial || !minimized {
-		return 10 * time.Millisecond // Preserve foreground and fragment maintenance.
+	if partial {
+		return udpReorderGrace
+	}
+	if !minimized {
+		return 10 * time.Millisecond
 	}
 	return 250 * time.Millisecond // Incoming datagrams wake ReadFromUDP immediately.
 }

@@ -78,19 +78,33 @@ float4 ConvertDirectNV12(float4 position : SV_Position) : SV_Target {
     return float4(float3(clamp(rgb,0,255))/255,1);
 }
 
-// Motion eligibility is cumulative until a NEW repair rebases that tile.
-// CPU mask updates for other tiles cannot revive an already invalidated patch.
+// Split the 1024 comparisons in a full 64x64 tile across 64 fragments.
+// Each R8 output encodes 0..4 hits exactly. Preserve the original even/even
+// sample locations and compare only the visible part of a partial edge tile.
+float CountRepairMotion(float4 position : SV_Position) : SV_Target {
+    int2 origin=int2(position.xy)*8, tile=origin/64;
+    if(Valid.Load(int3(tile,0))<0.5 || MotionValid.Load(int3(tile,0))<0.5) return 0;
+    int changed=0;
+    [loop] for(int y=origin.y;y<min(origin.y+8,int(SourceSize.y));y+=2) {
+        [loop] for(int x=origin.x;x<min(origin.x+8,int(SourceSize.x));x+=2) {
+            int3 delta=abs(int3(round(Video.Load(int3(x,y,0)).rgb*255))-int3(round(Repair.Load(int3(x,y,0)).rgb*255)));
+            if(any(delta>24)) changed++;
+        }
+    }
+    return min(changed,4)/255.0;
+}
+
+// Cumulative until a fresh repair rebases this tile. Never revive it just
+// because an unrelated tile's reliable mask was updated.
 float InvalidateGPURepairs(float4 position : SV_Position) : SV_Target {
     int2 tile=int2(position.xy);
     if(Valid.Load(int3(tile,0))<0.5 || MotionValid.Load(int3(tile,0))<0.5) return 0;
-    int changed=0;
-    [loop] for(int y=tile.y*64;y<min(tile.y*64+64,int(SourceSize.y));y+=2) {
-        [loop] for(int x=tile.x*64;x<min(tile.x*64+64,int(SourceSize.x));x+=2) {
-            int3 delta=abs(int3(round(Video.Load(int3(x,y,0)).rgb*255))-int3(round(Repair.Load(int3(x,y,0)).rgb*255)));
-            if(any(delta>24)) { if(++changed>=4) return 0; }
-        }
+    float hits=0;
+    [loop] for(int y=0;y<8;y++) {
+        [unroll] for(int x=0;x<8;x++)
+            hits+=Video.Load(int3(tile*8+int2(x,y),0)).r;
     }
-    return 1;
+    return hits < (3.5/255.0) ? 1 : 0;
 }
 
 float4 Source(int2 p) {

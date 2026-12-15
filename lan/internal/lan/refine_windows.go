@@ -20,10 +20,15 @@ func (v *viewer) setRefinePatch(m message, pixels []byte) {
 		v.mu.Unlock()
 		return
 	}
+	if pixels == nil && v.repairs.count == 0 {
+		v.mu.Unlock()
+		return
+	}
 	if len(v.repairs.valid) == 0 {
 		v.repairs.reset(v.width, v.height)
 	}
 	r := image.Rect(m.Left, m.Top, m.Left+m.Width, m.Top+m.Height)
+	revision := v.repairs.revision
 	if v.repairs.patch(r, pixels) && pixels != nil {
 		format := pixelBGRA
 		if v.frames.latest != nil {
@@ -32,9 +37,28 @@ func (v *viewer) setRefinePatch(m message, pixels []byte) {
 		v.repairs.rememberSurface(r, v.pixels, format)
 	}
 	h := v.hwnd
+	changed := revision != v.repairs.revision
 	v.mu.Unlock()
-	v.requestFramePaint(h)
+	if changed {
+		v.requestFramePaint(h)
+	}
 }
+
+// A single worker owns this buffer for the lifetime of the session. The PNG
+// encoder retains its compression workspace between tiles, not their pixels.
+type repairBuffer struct{ buf *png.EncoderBuffer }
+
+func (p *repairBuffer) Get() *png.EncoderBuffer  { return p.buf }
+func (p *repairBuffer) Put(b *png.EncoderBuffer) { p.buf = b }
+
+// Only defer the optional PNG layer. Continue sending motion clears and the
+// full-rate video stream, including during a long drag or scroll.
+func (s *hostSession) deferRepair(now time.Time) bool {
+	last := s.lastDragOrWheel.Load()
+	age := time.Duration(now.UnixNano() - last)
+	return last != 0 && age >= 0 && age < 125*time.Millisecond || s.tcp.Load() && s.videoBusy.Load()
+}
+
 func (s *hostSession) regionalRefineLoop() {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -51,6 +75,8 @@ func (s *hostSession) regionalRefineLoop() {
 	defer tick.Stop()
 	w, h := 0, 0
 	tracker := refineTiles{}
+	var out bytes.Buffer
+	enc := png.Encoder{CompressionLevel: png.BestSpeed, BufferPool: &repairBuffer{}}
 	hidden := s.cursorHidden.Load()
 	send := func(kind string, r image.Rectangle, data []byte) bool {
 		_, _, current := s.screenConfig()
@@ -70,8 +96,8 @@ func (s *hostSession) regionalRefineLoop() {
 		case <-s.refineWake:
 		case <-tick.C:
 		}
-		// Retain the capture/tracker and decoder state while hidden. Video still
-		// updates the latest picture; clipboard/files never share this gate.
+		// Keep the repair tracker while hidden. Clipboard and files stay live
+		// across both short minimizes and longer video pauses.
 		if s.minimized.Load() {
 			tick.Reset(time.Second)
 			continue
@@ -138,21 +164,36 @@ func (s *hostSession) regionalRefineLoop() {
 				return
 			}
 		}
+		// A TCP repair shares both wire and reader with video. Keep the
+		// critical section short and let pending video go first. Recheck
+		// motion next tick for any tiles we did not actually transmit.
+		if s.deferRepair(time.Now()) {
+			continue
+		}
+		side := 512
+		if s.tcp.Load() {
+			side = 256
+		}
 		sent := 0
+		start := time.Now()
+	repairs:
 		for _, ready := range tracker.ready(now) {
-			for y := ready.Min.Y; y < ready.Max.Y; y += 1024 {
-				for x := ready.Min.X; x < ready.Max.X; x += 1024 {
-					if sent >= 32 {
-						continue
+			for y := ready.Min.Y; y < ready.Max.Y; y += side {
+				for x := ready.Min.X; x < ready.Max.X; x += side {
+					if s.minimized.Load() || s.ctx.Err() != nil || !s.cursorHidden.Load() ||
+						sent >= 32 || (sent > 0 && time.Since(start) >= 20*time.Millisecond) {
+						break repairs
 					}
-					r := image.Rect(x, y, min(x+1024, ready.Max.X), min(y+1024, ready.Max.Y))
-					var out bytes.Buffer
-					enc := png.Encoder{CompressionLevel: png.BestSpeed}
+					r := image.Rect(x, y, min(x+side, ready.Max.X), min(y+side, ready.Max.Y))
+					out.Reset()
 					if err := enc.Encode(&out, bgraRectImage(pixels, w, r)); err != nil {
 						continue
 					}
 					if out.Len() > maxWireBody {
 						continue
+					}
+					if s.minimized.Load() || !s.cursorHidden.Load() || s.deferRepair(time.Now()) {
+						break repairs
 					}
 					if !send("refine-patch", r, out.Bytes()) {
 						return

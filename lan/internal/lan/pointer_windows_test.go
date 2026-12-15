@@ -86,7 +86,52 @@ func TestNativePointerCaptureFullscreenAndCancellation(t *testing.T) {
 	})
 	ucall("SetWindowLongPtrW", h, ^uintptr(3), filter)
 	defer ucall("SetWindowLongPtrW", h, ^uintptr(3), previous)
+	// Exercise the actual window procedure during a local move/resize.
+	ucall("SendMessageW", h, 0x231, 0, 0)
+	for i := 0; i < 5; i++ {
+		ucall("SetWindowPos", h, 0, 0, 0, uintptr(920+10*i), 600, 0x16)
+		v.setFrame(make([]byte, 1920*1080*4))
+	}
+	ucall("SendMessageW", h, 0x232, 0, 0)
+	for until := time.Now().Add(2 * time.Second); ; {
+		v.mu.Lock()
+		painted, latest := v.lastPaint, v.lastFrame
+		v.mu.Unlock()
+		if painted == latest && latest != 0 {
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatalf("resize lost newest frame %d/%d", painted, latest)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	ucall("SendMessageW", h, 0x112, 0xF030, 0)
+	for _, command := range []uintptr{0xF120, 0xF030} {
+		v.retryPaint(time.Hour)
+		v.mu.Lock()
+		first := v.paintRetry
+		v.mu.Unlock()
+		v.retryPaint(time.Hour)
+		v.mu.Lock()
+		second := v.paintRetry
+		v.mu.Unlock()
+		if first == nil || first != second {
+			t.Fatal("paint retries not coalesced")
+		}
+		ucall("SendMessageW", h, 0x112, 0xF020, 0)
+		v.mu.Lock()
+		pending := v.paintRetry != nil
+		v.mu.Unlock()
+		if !v.minimized.Load() || pending {
+			t.Fatal("minimized viewer retained paint retry")
+		}
+		ucall("SendMessageW", h, 0x112, command, 0)
+		style, _, _ := ucall("GetWindowLongPtrW", h, ^uintptr(15))
+		iconic, _, _ := ucall("IsIconic", h)
+		if iconic != 0 || v.minimized.Load() || style&0x00c00000 != 0 {
+			t.Fatalf("fullscreen restore failed via %x: style=%x", command, style)
+		}
+	}
 	var bounds rect
 	ucall("GetClientRect", h, uintptr(unsafe.Pointer(&bounds)))
 	for len(events) > 0 {

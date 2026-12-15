@@ -85,7 +85,8 @@ type d3d11Renderer struct {
 	nativeBaseline                    gpuTexture
 	nativeMask                        [2]gpuTexture
 	nativeMaskIndex                   int
-	invalidateGPU                     uintptr
+	motionCounts                      gpuTexture
+	countGPU, invalidateGPU           uintptr
 }
 
 func newD3D11(hwnd uintptr, cw, ch, sw, sh int) (_ *d3d11Renderer, err error) {

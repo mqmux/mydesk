@@ -207,6 +207,61 @@ func TestQueuedNACKRecoversStaticFrameWithNoFurtherVideo(t *testing.T) {
 	}
 }
 
+func TestUDPWholePictureRecoveryOnLoopback(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	listen := func() *net.UDPConn {
+		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		return conn
+	}
+	defer cancel()
+	from, to := listen(), listen()
+	p := testCipher(t)
+	s := &controllerSession{ctx: ctx, udp: to, rx: p, commands: make(chan message, 8), frames: make(chan videoFrame, 8)}
+	done := make(chan struct{})
+	go func() { defer close(done); s.readUDP(from.LocalAddr().(*net.UDPAddr)) }()
+	defer func() { cancel(); to.Close(); <-done }()
+	addr := to.LocalAddr().(*net.UDPAddr)
+	packets := map[uint64][]byte{}
+	for id := uint64(1); id <= 3; id++ {
+		packets[id] = splitFrame(p, videoFrame{id: id, epoch: 1, key: id == 1, codec: codecH264, data: []byte{byte(id)}})[0]
+		if id != 2 {
+			if _, err := from.WriteToUDP(packets[id], addr); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	select {
+	case req := <-s.commands:
+		if req.Type != "nack" || req.Frame != 2 || len(req.Missing) != 1 || req.Missing[0] != 0 {
+			t.Fatal("incorrect NACK", req)
+		}
+		if _, err := from.WriteToUDP(packets[2], addr); err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no NACK for whole missing picture")
+	}
+	order := newFrameOrder()
+	var delivered []byte
+	for i := 0; i < 3; i++ {
+		select {
+		case f := <-s.frames:
+			for _, ready := range order.push(f) {
+				delivered = append(delivered, ready.data...)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("incomplete picture chain")
+		}
+	}
+	if !bytes.Equal(delivered, []byte{1, 2, 3}) || s.dropped.Load() != 0 || len(s.commands) != 0 {
+		t.Fatal("unnecessary reset or out of order", delivered)
+	}
+}
+
 type pressureSocket struct {
 	*net.UDPConn
 	fault    error

@@ -75,6 +75,56 @@ func TestUDPReorderDuplicatesAndRetransmission(t *testing.T) {
 		t.Fatal("duplicate created phantom partial frame")
 	}
 }
+func TestUDPWholeFrameGapAndRetiredLoss(t *testing.T) {
+	a := newAssembler()
+	now := time.Now()
+	add := func(epoch, frame uint64, index, total uint16) {
+		t.Helper()
+		_, err := a.add(fragment{kind: packetVideo, epoch: epoch, frame: frame, index: index, total: total, payload: []byte{1}}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	add(1, 1, 0, 1)
+	add(1, 3, 0, 1)
+	if n, _ := a.maintenance(now.Add(time.Millisecond)); len(n) != 0 {
+		t.Fatal("no reorder grace")
+	}
+	add(1, 2, 0, 1)
+	if n, _ := a.maintenance(now.Add(4 * time.Millisecond)); len(n) != 0 {
+		t.Fatal("late frame retransmitted")
+	}
+	add(1, 5, 0, 1)
+	n, _ := a.maintenance(now.Add(4 * time.Millisecond))
+	if len(n) != 1 || n[0].Frame != 4 || len(n[0].Missing) != 1 || n[0].Missing[0] != 0 {
+		t.Fatal("no whole-frame NACK", n)
+	}
+	add(1, 4, 0, 1)
+	add(1, 6, 1, 2)
+	n, _ = a.maintenance(now.Add(4 * time.Millisecond))
+	if len(n) != 1 || n[0].Frame != 6 || len(n[0].Missing) != 1 || n[0].Missing[0] != 0 {
+		t.Fatal("no early selective NACK", n)
+	}
+	add(2, 9, 0, 1)
+	add(1, 6, 0, 2)
+	if n, expired := a.maintenance(now.Add(101 * time.Millisecond)); len(n) != 0 || expired != 0 || a.bytes != 0 {
+		t.Fatal("retired frame triggered recovery", n, expired, a.bytes)
+	}
+	add(2, 1000000, 0, 1)
+	if len(a.gaps) != 0 {
+		t.Fatal("unbounded gap repair")
+	}
+	add(2, 1000002, 0, 2)
+	key, err := a.add(fragment{kind: packetVideo, epoch: 2, frame: 1000003, key: true, total: 1, payload: []byte{1}}, now)
+	if key == nil || err != nil {
+		t.Fatal("lost keyframe")
+	}
+	add(2, 1000002, 1, 2)
+	if len(a.gaps) != 0 || len(a.frames) != 0 || a.bytes != 0 {
+		t.Fatal("keyframe did not retire obsolete loss")
+	}
+}
+
 func TestUDPAuthenticationAndLimits(t *testing.T) {
 	p := testCipher(t)
 	packet := p.seal(fragment{kind: packetVideo, codec: codecJPEG, frame: 1, total: 1, payload: []byte("jpeg")})

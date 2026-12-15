@@ -63,11 +63,15 @@ type controllerSession struct {
 	screenChanged                                                     chan struct{}
 	screenLatest                                                      uint64
 	readyScreen                                                       atomic.Uint64
+	retryReady                                                        atomic.Bool
 	monitorPending                                                    atomic.Bool
 	pendingFrom                                                       atomic.Uint64
 	monitorStarted                                                    atomic.Int64
 	monitorNotice                                                     string
 	viewerMinimized                                                   atomic.Bool
+	stateMu                                                           sync.Mutex
+	minimizedAt                                                       time.Time
+	pauseAfter                                                        time.Duration
 	directoryMu, directorySaveMu                                      sync.Mutex
 	commandDirectory, savedCommandDirectory                           string
 	gpuDecode                                                         string
@@ -95,6 +99,7 @@ func ControllerMain() {
 	renderer := flag.String("renderer", "auto", "display backend: auto (D3D11 GPU, compatibility fallback) or d2d (previous CPU sharp path)")
 	renderStats := flag.Bool("render-stats", false, "log display upload/submission and local frame age every 5 seconds")
 	latencyStats := flag.Bool("latency-stats", false, "log bounded local pipeline p50/p95/p99 every 5 seconds; not input-to-photon latency")
+	pauseAfter := flag.Duration("pause-after", 30*time.Second, "pause video after continuous minimize (e.g. 30s, 2m; 0 keeps video warm)")
 	list := flag.Bool("list", false, "discover devices and exit")
 	seconds := flag.Int("test-seconds", 0, "headless receive/decode test duration; no input injection")
 	iface := flag.String("interface", "", "local interface name or IPv4; default prefers physical LAN interfaces")
@@ -102,6 +107,9 @@ func ControllerMain() {
 	firewall := flag.String("firewall", "", "setup or remove application-scoped LAN firewall rules (confirmation/UAC required)")
 	version := flag.Bool("version", false, "print LAN build/protocol version and exit")
 	flag.Parse()
+	if *pauseAfter < 0 {
+		log.Fatal("pause-after must be a non-negative duration")
+	}
 	if *gpuDecode != "auto" && *gpuDecode != "on" && *gpuDecode != "off" {
 		log.Fatal("gpu-decode must be auto/on/off")
 	}
@@ -184,6 +192,7 @@ func ControllerMain() {
 	}
 	defer s.close()
 	s.decodeOutput = *decodeOutput
+	s.pauseAfter = *pauseAfter
 	s.gpuDecode = *gpuDecode
 	if *latencyStats {
 		s.pipeline = &pipelineMetrics{}
@@ -414,12 +423,13 @@ func (s *controllerSession) close() {
 		s.udp.Close()
 	}
 }
-func (s *controllerSession) enqueue(m message) {
+func (s *controllerSession) enqueue(m message) bool {
 	if s.pipeline != nil && m.Type == "input" {
 		m.queued = time.Now()
 	}
 	select {
 	case s.commands <- m:
+		return true
 	case <-s.ctx.Done():
 	default:
 		if m.Type == "input" && m.Input.Kind != "move" {
@@ -427,6 +437,7 @@ func (s *controllerSession) enqueue(m message) {
 			s.cancel()
 		}
 	}
+	return false
 }
 func (s *controllerSession) sendCommands() {
 	for {
@@ -540,10 +551,11 @@ func (s *controllerSession) requestKey() {
 		s.enqueue(message{Type: "keyframe"})
 	}
 }
+
 func (s *controllerSession) deliver(f videoFrame) {
 	// GPU decoder initialization can take ~200 ms. Give only that startup
 	// phase a larger window; normal streaming keeps at most four queued frames.
-	if s.decoded.Load() > 0 && time.Now().UnixNano() > s.warmupUntil.Load() && len(s.frames) >= 4 {
+	if len(s.frames) >= 4 && s.decoded.Load() > 0 && time.Now().UnixNano() > s.warmupUntil.Load() {
 		s.decodePressure.Add(1)
 		s.pressureWindow.record(time.Now())
 		s.dropped.Add(1)
@@ -571,7 +583,8 @@ func (s *controllerSession) readUDP(addr *net.UDPAddr) {
 		if s.transport.Load() || s.ctx.Err() != nil {
 			return
 		}
-		_ = s.udp.SetReadDeadline(time.Now().Add(udpReadInterval(len(a.frames) > 0, s.viewerMinimized.Load())))
+		interval := udpReadInterval(len(a.frames) > 0 || len(a.gaps) > 0, s.viewerMinimized.Load())
+		_ = s.udp.SetReadDeadline(time.Now().Add(interval))
 		n, peer, err := s.udp.ReadFromUDP(b)
 		now := time.Now()
 		if s.transport.Load() && len(a.frames) > 0 {
@@ -589,7 +602,13 @@ func (s *controllerSession) readUDP(addr *net.UDPAddr) {
 				}
 			} else if e == nil && f.kind == packetKeepalive && backgroundFeatureFor(s.welcome.Features) != "" && len(f.payload) == 0 && f.total == 0 && f.index == 0 {
 				s.lastUDP.Store(uint64(now.UnixNano()))
-				activity.keepalive(f.frame, now)
+				if f.frame == 0 && s.viewerMinimized.Load() && hasFeature(s.welcome.Features, pauseVideoFeature) {
+					// A lost final packet before a long pause cannot be repaired.
+					// Keep testing UDP liveness, without waiting for retired video.
+					activity.paused(now)
+				} else {
+					activity.keepalive(f.frame, now)
+				}
 			}
 		} else if err != nil && s.ctx.Err() != nil {
 			return
@@ -618,6 +637,7 @@ func (s *controllerSession) decode() {
 	order := newFrameOrder()
 	var decoder pictureDecoder
 	var epoch uint64
+	var decoderGeneration atomic.Uint64
 	var jpegCanvas []byte
 	screen := s.currentScreen()
 	hardware := !s.software
@@ -688,11 +708,30 @@ func (s *controllerSession) decode() {
 				s.view.mu.Lock()
 				viewGeneration := s.view.screenGeneration
 				s.view.mu.Unlock()
-				if next.ScreenGeneration != screen.ScreenGeneration || viewGeneration != next.ScreenGeneration {
-					if decoder != nil {
-						decoder.close()
-						decoder = nil
+				changed := next.ScreenGeneration != screen.ScreenGeneration || viewGeneration != next.ScreenGeneration
+				if changed {
+					// Include teardown of the previous decoder and UI handoff in
+					// the bounded startup allowance, before either can block.
+					s.warmupUntil.Store(time.Now().Add(500 * time.Millisecond).UnixNano())
+				}
+				// MF has a synchronous input/drain worker. A complete IDR
+				// can start the next reference chain after a pause or packet
+				// loss. A restart during active CPU readback may be due to
+				// decoder pressure. Keep its existing recovery and fallback.
+				if d, ok := decoder.(*nativeDecoder); ok && (changed || directActive) && d.reusable(screen, next, f) {
+					epoch = f.epoch
+					decoderGeneration.Store(next.ScreenGeneration)
+					if changed {
+						now := time.Now()
+						d.timing.init(next.FPS, now)
+						s.pressureWindow.init(now)
+						lastProgress, framesAtStart = now, s.decoded.Load()
 					}
+				} else if changed && decoder != nil {
+					decoder.close()
+					decoder = nil
+				}
+				if changed {
 					order.reset()
 					jpegCanvas = nil
 					if !s.view.resizeDesktop(s.ctx, next.Width, next.Height, next.ScreenGeneration) {
@@ -807,7 +846,7 @@ func (s *controllerSession) decode() {
 					}
 					format := output // immutable for this process/callback
 					var err error
-					generation := screen.ScreenGeneration
+					decoderGeneration.Store(screen.ScreenGeneration)
 					var gpu []func(*gpuDisplayFrame)
 					directActive = directAllowed && backend == "mf" && hardware
 					if directActive {
@@ -815,10 +854,14 @@ func (s *controllerSession) decode() {
 							s.gpuPictures.Add(1)
 							s.decoded.Add(1)
 							s.view.setGPUFrame(frame)
-							s.screenPictureReady(generation)
+							s.screenPictureReady(decoderGeneration.Load())
 						})
 					}
-					decoder, err = startPictureDecoder(decodeContext, backend, s.ffmpeg, hardware, format, screen.Width, screen.Height, screen.FPS, func() []byte { return s.view.bufferFor(format) }, func(b []byte) { s.decoded.Add(1); s.view.setSurface(b, format); s.screenPictureReady(generation) }, gpu...)
+					decoder, err = startPictureDecoder(decodeContext, backend, s.ffmpeg, hardware, format, screen.Width, screen.Height, screen.FPS, func() []byte { return s.view.bufferFor(format) }, func(b []byte) {
+						s.decoded.Add(1)
+						s.view.setSurface(b, format)
+						s.screenPictureReady(decoderGeneration.Load())
+					}, gpu...)
 					if err != nil {
 						if !recoverDecoder(err) {
 							return
@@ -936,6 +979,9 @@ func (s *controllerSession) stats() {
 			s.enqueue(message{Type: "ping", Frame: uint64(time.Now().UnixNano())})
 			// Reassert coalescible UI state in case a busy control queue dropped it.
 			s.sendViewerState()
+			if s.retryReady.Swap(false) {
+				s.notifyScreenReady()
+			}
 			rx, tx = nrx, ntx
 			received, displayed, dropped = r, p, loss
 		}

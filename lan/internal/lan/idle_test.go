@@ -39,8 +39,30 @@ func TestUDPIdleActivityAndVideoBlackhole(t *testing.T) {
 	}
 }
 
+func TestPausedUDPForgetsLostFinalPictureButStillDetectsOutage(t *testing.T) {
+	now := time.Now()
+	var a udpActivity
+	a.picture(21, now)
+	a.keepalive(22, now)
+	for i := 1; i <= 6; i++ {
+		at := now.Add(time.Duration(i) * 500 * time.Millisecond)
+		a.paused(at)
+		if a.stalled(at) || !a.waiting.IsZero() {
+			t.Fatal("retired video forced TCP while paused")
+		}
+	}
+	if !a.stalled(now.Add(6 * time.Second)) {
+		t.Fatal("pause masked lost UDP heartbeat")
+	}
+	a.keepalive(23, now.Add(7*time.Second))
+	a.keepalive(24, now.Add(10*time.Second))
+	if !a.stalled(now.Add(10 * time.Second)) {
+		t.Fatal("pause masked missing video after resume")
+	}
+}
+
 func TestUDPIdleReadInterval(t *testing.T) {
-	if udpReadInterval(false, false) != 10*time.Millisecond || udpReadInterval(false, true) != 250*time.Millisecond || udpReadInterval(true, false) != 10*time.Millisecond || udpReadInterval(true, true) != 10*time.Millisecond {
+	if udpReadInterval(false, false) != 10*time.Millisecond || udpReadInterval(false, true) != 250*time.Millisecond || udpReadInterval(true, false) != 3*time.Millisecond || udpReadInterval(true, true) != 3*time.Millisecond {
 		t.Fatal("idle polling or fragment repair interval changed unexpectedly")
 	}
 	p, err := makePacketCipher(make([]byte, 36))

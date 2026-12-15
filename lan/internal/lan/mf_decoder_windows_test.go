@@ -88,9 +88,19 @@ func TestNativeMFDecode(t *testing.T) {
 		t.Run(fmt.Sprintf("hardware-%t", hw), func(t *testing.T) {
 			var count int
 			d := &nativeDecoder{width: 128, height: 64, fps: 60, hardware: hw, format: pixelNV12}
+			var lease, first, saved []byte
+			d.buffer = func() []byte {
+				lease = make([]byte, 128*64*3/2)
+				return lease
+			}
 			if err := d.start(ctx, func(b []byte) {
-				if len(b) != 128*64*3/2 {
-					t.Error("wrong plane size")
+				if len(b) != 128*64*3/2 || len(lease) != len(b) || &b[0] != &lease[0] {
+					t.Error("wrong NV12 output buffer")
+				}
+				if count == 0 {
+					first, saved = b, bytes.Clone(b)
+				} else if !bytes.Equal(first, saved) || len(first) > 0 && len(b) > 0 && &b[0] == &first[0] {
+					t.Error("decoder overwrote a published NV12 picture")
 				}
 				count++
 			}); err != nil {

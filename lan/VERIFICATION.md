@@ -1,3 +1,52 @@
+# Verification — 2026-12-15
+
+## LAN 4.22 / interaction, frame delivery and minimized sessions
+
+Windows x64, Go 1.25.7, Core i5-12400F, T400 4 GB. Tests use generated pictures, private loopback connections, owned test windows, in-memory clipboard data and recorded input events. No user desktop recording, physical input injection or system clipboard writes were needed. The LAN protocol stays at v6. The longer video pause requires both peers to negotiate `minimize-pause-v1`.
+
+### Measured costs
+
+Two runs per version with `-benchtime=500ms -benchmem` on the same machine. The baseline used the previous source with the same benchmark harness. Timing ranges show run-to-run variation.
+
+| Work measured | Previous build | 4.22 |
+| --- | ---: | ---: |
+| Decode a 1024² test PNG and convert to BGRA | 21.87–22.22 ms, 1,048,592 allocations | 9.52–13.42 ms, 15 allocations |
+| Validate a fully repaired 1080p GPU mask, including one-pixel readback fence | 1.01–1.02 ms | 0.436 ms |
+| Encrypt, split, open, assemble and maintain a 96 KiB frame in memory | 201–207 µs, 435 allocations | 116–127 µs, 349 allocations |
+| Three Win32 queries used for cursor/input handling | 3.11 µs, 11 allocations | 0.68–1.12 µs, 2 allocations |
+
+The GPU implementation adds a small intermediate texture and an extra pass. Static fully eligible tiles are the expensive case for the earlier shader. A high-motion scene can invalidate tiles early. The PNG benchmark deliberately keeps the old patch size for comparison. Production sends at most 512×512 per UDP-session patch or 256×256 with TCP video, on the reliable connection in either case. These isolated costs cannot be added together to predict end-to-end latency.
+
+### Background behavior
+
+- Across repeated 1080p60 H.264 UDP runs we measured 119–121 decoded pictures over two seconds while minimized with the video pipeline warm. After pausing, the same two-second samples measured zero new video sends and zero decoded pictures. The Go test process hosting both endpoints used about 47–78 ms of CPU time in the warm samples. No additional CPU ticks were recorded in those paused samples. This counter excludes the external encoder, GPU and other processes, and has limited resolution. Session traffic, auxiliary services and some allocated graphics resources remain.
+- The pause tests shorten the threshold. A separate deterministic test checks 29 and 30 seconds, restore, repeated minimize, legacy capability negotiation and the zero override. Paused sessions kept the original UDP/TCP transport and served synthetic clipboard and F8 directory requests. The 1080p H.264 tests measured 143–195 ms from restore to a decoded picture acknowledged by the host in earlier trials. The final run measured 144 ms on UDP and 300 ms on TCP. The 320×180 JPEG test measured about 21 ms. These intervals include polling for acknowledgement and exclude physical scan-out. Real desktop capture, different drivers and software codecs can take longer.
+- An early resume test exposed a redundant encoder restart when the old decoder was closing. The startup allowance now covers teardown and the window handoff. Tests require a single new encoder epoch, guard against stale input and check shared texture pool reuse on the matching H.264 route.
+
+### Foreground verification
+
+- The 1080p60 UDP test moves an owned 2560×1440 viewport 180 times in 1.5 seconds. An intermediate implementation throttled all local moves and resizes, measuring 38.1 and 40.2 submissions/s during moves. Restricting coalescing to actual D3D11 buffer resizes gave 59.5, 59.6 and 60.3 submissions/s with zero reported drops in three trials. Restore to a fresh submission and host acknowledgement took 151–172 ms. The earlier 38–40 result was from a discarded experiment, not a measurement of 4.21. The test moves a real window programmatically and does not reproduce physical mouse or monitor timing.
+- Synthetic 1080p60 sessions measured about 60 application display submissions/s on UDP and TCP. Four 1080p120 shared-GPU runs measured 119–120.5 submissions/s with zero reported drops. 60 FPS moving-window runs had roughly 31 ms p95 between submissions and 30–31 ms p95 between synthetic encoder outputs.
+- The legacy MF CPU readback route now writes NV12 directly into a leased viewer buffer. A dedicated test verifies stable ownership, crop and color. A receiver-side wait of up to 4 ms when full degraded a 120 FPS Q100 UDP trial to 92.7 FPS and was rejected. Reusing the MF CPU readback decoder after overflows also left large gaps. The final design retains nonblocking admission, the four-picture steady-state queue, and automatic fallback in this case. In six subsequent 120 FPS compatibility trials with FFmpeg present, three reported drops per trial preceded fallback and steady display submissions reached 119–121/s. This route can still stutter during fallback.
+- The 120 FPS shared-GPU tests still had about 22 ms p95 between display submissions. Synthetic encoder output already had about 20–22 ms p95 gaps. The baseline UDP test had about 22 ms p95 between submissions as well. This does not establish an overall frame-pacing improvement on two physical PCs. Use `-latency-stats` and `-send-stats` to compare the same real drag or scroll workload on both builds.
+- An encrypted UDP loopback test omits the complete second picture, verifies a selective request and delivers the repaired sequence in order. Additional tests cover brief reordering, bounded gaps, keyframe and epoch retirement, local resize completion, both fullscreen restore commands, drag capture, early return of repair work during remote drags, and repair-mask threshold and edge pixels.
+
+### Reproduction
+
+The final ordinary test run and vet command passed. The GPU, media and UI run passed 179 top-level tests and skipped nine opt-in cases. The moving 1440p window reached 59.6 submissions/s with zero reported drops, a 31.57 ms p95 submission interval and a 166 ms resume to fresh submission and confirmation.
+
+From the Windows x64 Go environment in this directory, run the following commands. The optional tests open temporary native windows and need the runtime files. Desktop capture and separate historical A/B probes remain disabled.
+
+```powershell
+go test ./... -count=1
+go vet -unsafeptr=false ./...
+$env:MYDESK_LAN_GPU_TEST='1'
+$env:MYDESK_LAN_MEDIA_TEST='1'
+$env:MYDESK_LAN_UI_TEST='1'
+go test ./... -v -count=1 -timeout 300s
+go test ./internal/lan -run '^$' -bench 'RepairPNG|LANPackets|ViewerCursorQueries|GPURepairMask' -benchmem -benchtime=500ms -count=2
+```
+
 # Verification — 2026-11-02
 
 ## LAN controller 4.21 / F7 cursor policy survives mouse movement

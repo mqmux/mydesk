@@ -137,7 +137,8 @@ func TestGPURepairMotionEligibility(t *testing.T) {
 	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	r, err := newD3D11(0, 128, 64, 128, 64)
+	const width, height = 123, 63 // Partial tiles on both edges.
+	r, err := newD3D11(0, width, height, width, height)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,20 +146,23 @@ func TestGPURepairMotionEligibility(t *testing.T) {
 	if err := r.prepareNativeRepairs(); err != nil {
 		t.Fatal(err)
 	}
-	pixels := bytes.Repeat([]byte{40, 60, 80, 255}, 128*64)
-	comCall(r.context, 48, r.source[0].texture, 0, 0, uintptr(unsafe.Pointer(&pixels[0])), 128*4, 0)
+	pixels := bytes.Repeat([]byte{40, 60, 80, 255}, width*height)
+	upload := func() {
+		comCall(r.context, 48, r.source[0].texture, 0, 0, uintptr(unsafe.Pointer(&pixels[0])), width*4, 0)
+	}
+	upload()
 	r.sourceIndex = 0
-	r.rebaseNativeRepair(image.Rect(0, 0, 128, 64))
+	r.rebaseNativeRepair(image.Rect(0, 0, width, height))
 	mask := []byte{255, 255}
 	comCall(r.context, 48, r.mask.texture, 0, 0, uintptr(unsafe.Pointer(&mask[0])), 2, 0)
 	r.hasRepairs = true
 	r.checkNativeRepairs()
-	for y := 0; y < 64; y++ {
+	for y := 0; y < height; y++ {
 		for x := 0; x < 64; x++ {
-			pixels[(y*128+x)*4] = 200
+			pixels[(y*width+x)*4] = 200
 		}
 	}
-	comCall(r.context, 48, r.source[0].texture, 0, 0, uintptr(unsafe.Pointer(&pixels[0])), 128*4, 0)
+	upload()
 	r.checkNativeRepairs()
 	// Copy the R8 mask through the source shader to a validation BGRA surface.
 	shader, err := r.shader("ReadMotionMask", "ps_4_0", 15)
@@ -183,9 +187,22 @@ func TestGPURepairMotionEligibility(t *testing.T) {
 	comCall(r.context, 48, r.mask.texture, 0, 0, uintptr(unsafe.Pointer(&mask[0])), 2, 0)
 	r.checkNativeRepairs()
 	check(0, 255)
-	r.rebaseNativeRepair(image.Rect(0, 0, 64, 64))
+	r.rebaseNativeRepair(image.Rect(0, 0, 64, height))
 	r.checkNativeRepairs()
 	check(255, 255)
+	// Split the four hits across four different 8x8 cells. A delta of
+	// exactly 24 and odd coordinates must not contribute a fourth hit.
+	for _, x := range []int{64, 72, 80, 89} {
+		pixels[x*4] += 25
+	}
+	pixels[(width*height-1)*4] += 24
+	upload()
+	r.checkNativeRepairs()
+	check(255, 255)
+	pixels[(width*height-1)*4]++
+	upload()
+	r.checkNativeRepairs()
+	check(255, 0)
 }
 
 func TestGPUVideoSessionAndMinimize(t *testing.T) {
@@ -193,9 +210,16 @@ func TestGPUVideoSessionAndMinimize(t *testing.T) {
 		t.Skip("real shared-GPU UI/session opt-in")
 	}
 	ff, _ := filepath.Abs(filepath.Join("..", "..", "runtime", "ffmpeg.exe"))
-	for _, scenario := range []struct{ tcp, smooth bool }{{false, false}, {true, false}, {false, true}, {true, true}} {
-		tcp, smooth := scenario.tcp, scenario.smooth
-		t.Run(fmt.Sprintf("TCP-%t/Smooth-%t", tcp, smooth), func(t *testing.T) {
+	for _, scenario := range []struct {
+		tcp, smooth bool
+		fps         int
+	}{{false, false, 120}, {true, false, 120}, {false, true, 120}, {true, true, 120}, {false, true, 60}} {
+		tcp, smooth, fps := scenario.tcp, scenario.smooth, scenario.fps
+		name := fmt.Sprintf("TCP-%t/Smooth-%t", tcp, smooth)
+		if fps == 60 {
+			name = "Moving1440p60"
+		}
+		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			tlsConfig, err := ephemeralTLS()
@@ -207,7 +231,7 @@ func TestGPUVideoSessionAndMinimize(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer ln.Close()
-			h := &host{code: "GPU-video-test", queueGrace: smooth, udpSmoothing: smooth, sendStats: true, cfg: videoConfig{fps: 120, quality: 100, area: desktop{width: 1920, height: 1080}, ffmpeg: ff, encoder: "auto", capture: "auto", source: "test"}}
+			h := &host{code: "GPU-video-test", queueGrace: smooth, udpSmoothing: smooth, sendStats: true, cfg: videoConfig{fps: fps, quality: 100, area: desktop{width: 1920, height: 1080}, ffmpeg: ff, encoder: "auto", capture: "auto", source: "test"}}
 			go func() {
 				for {
 					c, e := ln.Accept()
@@ -217,13 +241,16 @@ func TestGPUVideoSessionAndMinimize(t *testing.T) {
 					go h.accept(ctx, c.(*tls.Conn), false)
 				}
 			}()
-			s, err := connectController(context.WithValue(ctx, decoderBackendKey{}, "mf"), cancel, ln.Addr().String(), h.code, 120, "", false, net.IPv4(127, 0, 0, 1))
+			s, err := connectController(context.WithValue(ctx, decoderBackendKey{}, "mf"), cancel, ln.Addr().String(), h.code, fps, "", false, net.IPv4(127, 0, 0, 1))
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer s.close()
 			s.gpuDecode = "auto"
 			s.pipeline = &pipelineMetrics{}
+			if fps == 60 {
+				s.pauseAfter = 250 * time.Millisecond
+			}
 			s.view = &viewer{width: 1920, height: 1080, pipeline: s.pipeline, onInput: func(inputEvent) {}}
 			if err := s.start(tcp, false); err != nil {
 				t.Fatal(err)
@@ -240,6 +267,13 @@ func TestGPUVideoSessionAndMinimize(t *testing.T) {
 				<-viewDone
 			}()
 			waitJPEG(t, func() bool { return s.gpuPictures.Load() > 20 })
+			if fps == 60 {
+				h.mu.Lock()
+				hs := h.session
+				h.mu.Unlock()
+				testMovingViewer(t, s, hs)
+				return
+			}
 			time.Sleep(2 * time.Second)
 			before := s.gpuPictures.Load()
 			s.view.mu.Lock()
@@ -288,6 +322,67 @@ func TestGPUVideoSessionAndMinimize(t *testing.T) {
 	}
 }
 
+// Synthetic 1080p60 input, an owned 1440p viewport and only local window
+// messages. Measure frame submission, not display scan-out or network RTT.
+func testMovingViewer(t *testing.T, s *controllerSession, host *hostSession) {
+	t.Helper()
+	v := s.view
+	v.mu.Lock()
+	h := v.hwnd
+	v.mu.Unlock()
+	if h == 0 {
+		t.Fatal("missing viewport")
+	}
+	ucall("SetWindowLongPtrW", h, ^uintptr(15), 0x92000000)
+	if ok, _, err := ucall("SetWindowPos", h, 0, 0, 0, 2560, 1440, 0x434); ok == 0 {
+		t.Fatal(err)
+	}
+	displayed := func() uint64 { v.mu.Lock(); defer v.mu.Unlock(); return v.displayed }
+	time.Sleep(400 * time.Millisecond)
+	var viewport rect
+	ucall("GetClientRect", h, uintptr(unsafe.Pointer(&viewport)))
+	if viewport.Right != 2560 || viewport.Bottom != 1440 {
+		t.Fatal("unexpected viewport", viewport)
+	}
+	s.pipeline.summary()
+	before := displayed()
+	start := time.Now()
+	time.Sleep(1500 * time.Millisecond)
+	still := float64(displayed()-before) / time.Since(start).Seconds()
+	t.Logf("1440p steady: %.1f Hz | %s", still, s.pipeline.summary())
+	epoch := host.epoch.Load()
+	ucall("SendMessageW", h, 0x231, 0, 0)
+	before = displayed()
+	start = time.Now()
+	for i := 0; i < 180; i++ {
+		time.Sleep(time.Until(start.Add(time.Duration(i) * time.Second / 120)))
+		if ok, _, err := ucall("SetWindowPos", h, 0, uintptr(i%120), 20, 0, 0, 0x15); ok == 0 {
+			t.Fatal(err)
+		}
+	}
+	ucall("SendMessageW", h, 0x232, 0, 0)
+	moving := float64(displayed()-before) / time.Since(start).Seconds()
+	t.Logf("1440p moving: %.1f Hz, drops=%d | %s", moving, s.dropped.Load(), s.pipeline.summary())
+	if still < 54 || moving < 54 || host.epoch.Load() != epoch || s.transport.Load() {
+		t.Fatal("video stalled during local movement")
+	}
+	ucall("SendMessageW", h, 0x112, 0xf020, 0)
+	waitJPEG(t, func() bool { return host.videoPaused.Load() })
+	time.Sleep(150 * time.Millisecond)
+	before = displayed()
+	start = time.Now()
+	ucall("SendMessageW", h, 0x112, 0xf120, 0)
+	waitJPEG(t, func() bool {
+		v.mu.Lock()
+		defer v.mu.Unlock()
+		return v.screenGeneration == 2 && v.frames.latest != nil && v.lastPaint == v.frames.latest.sequence && v.displayed > before && host.screenReady.Load() == 2
+	})
+	t.Logf("1440p resume to fresh submission and confirmation: %v", time.Since(start))
+	if host.epoch.Load() != epoch+1 || s.transport.Load() || s.activeDecoder.Load() != 1 {
+		t.Fatal("unexpected restart or fallback after restore")
+	}
+}
+
 func TestGPUDecodeScreenHandoff(t *testing.T) {
 	if os.Getenv("MYDESK_LAN_MEDIA_TEST") != "1" || os.Getenv("MYDESK_LAN_GPU_TEST") != "1" {
 		t.Skip("native GPU screen handoff opt-in")
@@ -302,19 +397,20 @@ func TestGPUDecodeScreenHandoff(t *testing.T) {
 	defer func() { s.close(); <-done }()
 	var id uint64
 	var previous *sharedGPUPool
-	for i, size := range [][2]int{{128, 64}, {192, 96}, {128, 64}} {
+	for i, size := range [][2]int{{128, 64}, {192, 96}, {128, 64}, {128, 64}} {
 		w, h := size[0], size[1]
-		generation := uint64(i + 1)
+		epoch := uint64(i + 1)
+		generation := min(epoch, 3) // Final epoch simulates same-screen loss recovery.
 		data, err := helperCommand(ctx, ff, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", fmt.Sprintf("testsrc2=size=%dx%d:rate=60", w, h), "-frames:v", "6", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "8", "-bf", "0", "-bsf:v", "h264_metadata=aud=insert", "-f", "h264", "pipe:1").Output()
 		if err != nil {
 			t.Fatal(err)
 		}
 		desc := first
-		desc.Width, desc.Height, desc.Epoch, desc.ScreenGeneration = w, h, generation, generation
+		desc.Width, desc.Height, desc.Epoch, desc.ScreenGeneration = w, h, epoch, generation
 		s.registerScreen(desc)
 		if err := readAccessUnits(bytes.NewReader(data), func(b []byte, key bool) error {
 			id++
-			s.frames <- videoFrame{id: id, epoch: generation, codec: codecH264, key: key, data: b, at: time.Now()}
+			s.frames <- videoFrame{id: id, epoch: epoch, codec: codecH264, key: key, data: b, at: time.Now()}
 			return nil
 		}); err != nil {
 			t.Fatal(err)
@@ -327,10 +423,10 @@ func TestGPUDecodeScreenHandoff(t *testing.T) {
 			t.Fatal("missing GPU screen picture", generation)
 		}
 		f := frame.native.(*gpuDisplayFrame)
-		if f.width != w || f.height != h || f.pool == previous {
-			t.Fatal("old screen surface/pool reused")
+		if f.width != w || f.height != h || (f.pool == previous) != (epoch != generation) {
+			t.Fatal("unexpected GPU pool after resolution change or packet recovery", epoch)
 		}
-		if previous != nil {
+		if previous != nil && epoch == generation {
 			previous.mu.Lock()
 			closed, available := previous.closed, len(previous.free)
 			previous.mu.Unlock()

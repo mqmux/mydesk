@@ -12,6 +12,8 @@ const repairResyncFeature = "repair-resync-v1"
 
 func (r *d3d11Renderer) clearNativeState() {
 	r.nativeBaseline.close()
+	r.motionCounts.close()
+	releaseCOM(&r.countGPU)
 	for i := range r.nativeMask {
 		r.nativeMask[i].close()
 	}
@@ -39,6 +41,12 @@ func (r *d3d11Renderer) prepareNativeRepairs() error {
 		zero := [4]float32{}
 		comCall(r.context, 50, r.nativeMask[i].rtv, uintptr(unsafe.Pointer(&zero[0])))
 	}
+	if r.motionCounts, err = r.texture(r.mask.w*8, r.mask.h*8, 61, true); err != nil {
+		return err
+	}
+	if r.countGPU, err = r.shader("CountRepairMotion", "ps_4_0", 15); err != nil {
+		return err
+	}
 	r.invalidateGPU, err = r.shader("InvalidateGPURepairs", "ps_4_0", 15)
 	return err
 }
@@ -59,6 +67,8 @@ func (r *d3d11Renderer) checkNativeRepairs() {
 	next := 1 - r.nativeMaskIndex
 	views := [6]uintptr{r.source[r.sourceIndex].srv, r.nativeBaseline.srv, r.mask.srv, 0, 0, r.nativeMask[r.nativeMaskIndex].srv}
 	c := displayConstants{SourceW: uint32(r.sw), SourceH: uint32(r.sh)}
+	r.passViews(r.motionCounts.rtv, r.countGPU, views, c, 0, 0, r.motionCounts.w, r.motionCounts.h)
+	views[0], views[1] = r.motionCounts.srv, 0
 	r.passViews(r.nativeMask[next].rtv, r.invalidateGPU, views, c, 0, 0, r.mask.w, r.mask.h)
 	r.nativeMaskIndex = next
 }

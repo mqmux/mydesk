@@ -22,7 +22,7 @@ import (
 const (
 	defaultPort     = 29860
 	protocolVersion = 6
-	buildVersion    = "4.20-key-match"
+	buildVersion    = "4.22-smooth"
 	maxFPS          = 120
 	maxWireBody     = 32 << 20
 	packetSize      = 1200
@@ -42,6 +42,7 @@ const (
 type message struct {
 	queued           time.Time  // Local-only, never serialized; no input content in metrics.
 	Minimized        *bool      `json:"minimized,omitempty"`
+	PauseVideo       bool       `json:"pauseVideo,omitempty"`
 	Features         []string   `json:"features,omitempty"`
 	ScreenGeneration uint64     `json:"screenGeneration,omitempty"`
 	Monitor          int        `json:"monitor,omitempty"`
@@ -118,15 +119,16 @@ func (w *wire) send(m message, body []byte) error {
 		timeout = 3 * time.Second
 	}
 	_ = w.conn.SetWriteDeadline(time.Now().Add(timeout))
-	var p [8]byte
+	// One write for the prefix and JSON, including all pointer events.
+	// Keep the body separate so large video/file payloads are never copied.
+	p := make([]byte, 8+len(h))
 	binary.BigEndian.PutUint32(p[:4], uint32(len(h)))
 	binary.BigEndian.PutUint32(p[4:], uint32(len(body)))
-	for _, b := range [][]byte{p[:], h, body} {
-		if err := writeAll(w.conn, b); err != nil {
-			return err
-		}
+	copy(p[8:], h)
+	if err := writeAll(w.conn, p); err != nil {
+		return err
 	}
-	return nil
+	return writeAll(w.conn, body)
 }
 func (w *wire) read() (message, []byte, error) {
 	if w.timeout > 0 {
@@ -234,7 +236,7 @@ type fragment struct {
 }
 
 func (p *packetCipher) seal(f fragment) []byte {
-	h := make([]byte, udpHeaderSize)
+	h := make([]byte, udpHeaderSize, udpHeaderSize+len(f.payload)+p.aead.Overhead())
 	copy(h, "LND1")
 	h[4] = f.kind
 	h[5] = f.codec
@@ -295,10 +297,16 @@ type partialFrame struct {
 	count, bytes    int
 	first, lastNack time.Time
 }
+
+const udpReorderGrace = 3 * time.Millisecond
+
 type assembler struct {
-	frames    map[uint64]*partialFrame
-	completed map[uint64]time.Time
-	bytes     int
+	frames                  map[uint64]*partialFrame
+	completed               map[uint64]time.Time
+	bytes                   int
+	nextSweep               time.Time
+	epoch, highest, lastKey uint64
+	gaps                    map[uint64]time.Time
 }
 
 func newAssembler() *assembler {
@@ -308,7 +316,33 @@ func (a *assembler) add(f fragment, now time.Time) (*videoFrame, error) {
 	if f.kind != packetVideo {
 		return nil, nil
 	}
-	if _, ok := a.completed[f.frame]; ok {
+	if f.epoch < a.epoch || f.epoch == a.epoch && f.frame < a.lastKey {
+		return nil, nil
+	}
+	if f.epoch > a.epoch {
+		// Global frame IDs never repeat. Retired partial pictures must not
+		// request a second encoder restart on their delayed timeout.
+		clear(a.frames)
+		clear(a.gaps)
+		a.bytes, a.highest, a.lastKey, a.epoch = 0, 0, 0, f.epoch
+	}
+	if f.frame > a.highest {
+		// A whole lost datagram (common for small desktop changes) leaves
+		// no partial frame to NACK. Request fragment zero once, only for
+		// short holes within this epoch. A returned multi-part frame then
+		// uses the usual bounded selective repair path.
+		if a.highest != 0 && !f.key && f.frame-a.highest <= 3 {
+			for id := a.highest + 1; id < f.frame && len(a.gaps) < 4; id++ {
+				if a.gaps == nil {
+					a.gaps = make(map[uint64]time.Time)
+				}
+				a.gaps[id] = now
+			}
+		}
+		a.highest = f.frame
+	}
+	delete(a.gaps, f.frame)
+	if at, ok := a.completed[f.frame]; ok && now.Sub(at) <= time.Second {
 		return nil, nil
 	}
 	p := a.frames[f.frame]
@@ -335,11 +369,27 @@ func (a *assembler) add(f fragment, now time.Time) (*videoFrame, error) {
 	if p.count != len(p.parts) {
 		return nil, nil
 	}
-	b := make([]byte, 0, p.bytes)
-	for _, part := range p.parts {
-		b = append(b, part...)
+	b := p.parts[0]
+	if len(p.parts) > 1 {
+		b = make([]byte, 0, p.bytes)
+		for _, part := range p.parts {
+			b = append(b, part...)
+		}
 	}
 	a.remove(f.frame)
+	if f.key {
+		a.lastKey = f.frame
+		for id := range a.frames {
+			if id < f.frame {
+				a.remove(id)
+			}
+		}
+		for id := range a.gaps {
+			if id < f.frame {
+				delete(a.gaps, id)
+			}
+		}
+	}
 	a.completed[f.frame] = now
 	return &videoFrame{id: f.frame, epoch: f.epoch, codec: f.codec, key: f.key, data: b, at: now}, nil
 }
@@ -350,13 +400,26 @@ func (a *assembler) remove(id uint64) {
 	}
 }
 func (a *assembler) maintenance(now time.Time) ([]message, int) {
-	for id, at := range a.completed {
-		if now.Sub(at) > time.Second {
-			delete(a.completed, id)
+	// This runs on every datagram. Expire partial pictures promptly, but
+	// avoid walking an entire second of completed IDs per fragment.
+	if !now.Before(a.nextSweep) {
+		for id, at := range a.completed {
+			if now.Sub(at) > time.Second {
+				delete(a.completed, id)
+			}
 		}
+		a.nextSweep = now.Add(100 * time.Millisecond)
 	}
 	var out []message
 	expired := 0
+	for id, at := range a.gaps {
+		if age := now.Sub(at); age >= udpReorderGrace {
+			delete(a.gaps, id)
+			if age < 100*time.Millisecond {
+				out = append(out, message{Type: "nack", Frame: id, Missing: []uint16{0}})
+			}
+		}
+	}
 	for id, p := range a.frames {
 		age := now.Sub(p.first)
 		if age > 100*time.Millisecond {
@@ -365,7 +428,11 @@ func (a *assembler) maintenance(now time.Time) ([]message, int) {
 			expired++
 			continue
 		}
-		if age < 12*time.Millisecond || (!p.lastNack.IsZero() && now.Sub(p.lastNack) < 20*time.Millisecond) {
+		delay := 12 * time.Millisecond
+		if id < a.highest || p.parts[len(p.parts)-1] != nil {
+			delay = udpReorderGrace // Known gap. Still allow brief packet reordering.
+		}
+		if age < delay || (!p.lastNack.IsZero() && now.Sub(p.lastNack) < 20*time.Millisecond) {
 			continue
 		}
 		missing := make([]uint16, 0, 64)

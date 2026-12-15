@@ -19,14 +19,26 @@ var user32 = syscall.NewLazyDLL("user32.dll")
 var gdi32 = syscall.NewLazyDLL("gdi32.dll")
 var kernel32 = syscall.NewLazyDLL("kernel32.dll")
 
+// All names are internal Win32 entry points. Retain the resolved LazyProcs
+// across the many hit tests, cursor changes and paints on the viewer thread.
+var userProcs, gdiProcs sync.Map
+
+func winProc(cache *sync.Map, dll *syscall.LazyDLL, name string) *syscall.LazyProc {
+	if p, ok := cache.Load(name); ok {
+		return p.(*syscall.LazyProc)
+	}
+	p, _ := cache.LoadOrStore(name, dll.NewProc(name))
+	return p.(*syscall.LazyProc)
+}
+
 //go:uintptrescapes
 func ucall(name string, args ...uintptr) (uintptr, uintptr, error) {
-	return user32.NewProc(name).Call(args...)
+	return winProc(&userProcs, user32, name).Call(args...)
 }
 
 //go:uintptrescapes
 func gcall(name string, args ...uintptr) (uintptr, uintptr, error) {
-	return gdi32.NewProc(name).Call(args...)
+	return winProc(&gdiProcs, gdi32, name).Call(args...)
 }
 func utf16(s string) *uint16 { p, _ := syscall.UTF16PtrFromString(s); return p }
 
@@ -150,9 +162,20 @@ func bgraImage(b []byte, w, h int) *image.RGBA {
 	}
 	return img
 }
+
+// Takes ownership of the freshly decoded image. Opaque PNG repairs from the
+// host decode into packed RGBA. Reuse that storage instead of allocating an
+// interface per pixel and a second whole image on the video reader.
 func imageBGRA(img image.Image, w, h int) []byte {
-	b := make([]byte, w*h*4)
 	bounds := img.Bounds()
+	if rgba, ok := img.(*image.RGBA); ok && bounds.Dx() == w && bounds.Dy() == h && rgba.Stride == w*4 && len(rgba.Pix) == w*h*4 {
+		b := rgba.Pix
+		for i := 0; i+3 < len(b); i += 4 {
+			b[i], b[i+2], b[i+3] = b[i+2], b[i], 255
+		}
+		return b
+	}
+	b := make([]byte, w*h*4)
 	for y := 0; y < h; y++ {
 		for x := 0; x < w; x++ {
 			r, g, bl, _ := img.At(x+bounds.Min.X, y+bounds.Min.Y).RGBA()
@@ -378,6 +401,9 @@ type viewer struct {
 	remoteCursorID                         atomic.Uint32
 	remoteCursorKnown, remoteCursorVisible atomic.Bool
 	paintPending                           atomic.Bool
+	paintRetry                             *time.Timer // protected by mu
+	interactiveMove                        bool
+	lastResizePaint                        time.Time
 	pipeline                               *pipelineMetrics
 }
 
@@ -396,6 +422,36 @@ func (v *viewer) requestFramePaint(h uintptr) {
 		if ok, _, _ := ucall("PostMessageW", h, 0x8001, 0, 0); ok == 0 {
 			v.paintPending.Store(false)
 		}
+	}
+}
+
+// Window timers clamp short delays to 10 ms. Keep just one asynchronous
+// wake-up, coalesced with incoming video. Only the UI thread paints.
+func (v *viewer) retryPaint(delay time.Duration) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	h := v.hwnd
+	if v.paintRetry != nil || v.minimized.Load() || v.closed || h == 0 {
+		return
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
+		v.mu.Lock()
+		defer v.mu.Unlock()
+		if v.paintRetry == timer {
+			v.paintRetry = nil
+			if !v.closed && v.hwnd == h {
+				v.requestFramePaint(h)
+			}
+		}
+	})
+	v.paintRetry = timer
+}
+
+func (v *viewer) cancelPaintRetryLocked() {
+	if v.paintRetry != nil {
+		v.paintRetry.Stop()
+		v.paintRetry = nil
 	}
 }
 
@@ -469,8 +525,18 @@ func (v *viewer) paint() {
 	cw, ch := int(r.Right), int(r.Bottom)
 	iconic, _, _ := ucall("IsIconic", v.hwnd)
 	if cw < 1 || ch < 1 || iconic != 0 {
-		ucall("KillTimer", v.hwnd, 10)
 		return
+	}
+	// Moving a window also enters the modal sizing loop, but does not
+	// require reallocating swap-chain buffers. Only defer actual DXGI
+	// resizes. A local move or a remote drag retains normal frame cadence.
+	if v.interactiveMove && v.gpu != nil && (v.gpu.cw != cw || v.gpu.ch != ch) {
+		now := time.Now()
+		if wait := v.lastResizePaint.Add(time.Second / 60).Sub(now); wait > 0 {
+			v.retryPaint(wait)
+			return
+		}
+		v.lastResizePaint = now
 	}
 	if !v.gpuTried {
 		v.gpuTried = true
@@ -516,7 +582,7 @@ func (v *viewer) paint() {
 				})
 			}
 			v.mu.Unlock()
-			ucall("SetTimer", v.hwnd, 10, 2, 0)
+			v.retryPaint(2 * time.Millisecond)
 			return
 		}
 		if err != nil {
@@ -531,11 +597,11 @@ func (v *viewer) paint() {
 		} else if !presented {
 			// A short one-shot timer yields to keyboard/mouse messages instead of
 			// blocking on DXGI or spinning posted render messages.
-			retry := uintptr(8)
+			retry := 4 * time.Millisecond
 			if v.gpu.occluded {
-				retry = 250
+				retry = 250 * time.Millisecond
 			}
-			ucall("SetTimer", v.hwnd, 10, retry, 0)
+			v.retryPaint(retry)
 		}
 	}
 	if v.gpu == nil {
@@ -546,6 +612,7 @@ func (v *viewer) paint() {
 	}
 	if presented && s.frame != nil {
 		v.mu.Lock()
+		v.cancelPaintRetryLocked()
 		if s.frame.sequence != v.lastPaint {
 			now := time.Now()
 			v.pipeline.observe(3, times.upload)
@@ -652,12 +719,6 @@ func (v *viewer) run() error {
 			}
 			return 0
 		case 0x113:
-			if w == 10 {
-				ucall("KillTimer", hwnd, 10)
-				ucall("InvalidateRect", hwnd, 0, 0)
-				ucall("UpdateWindow", hwnd)
-				return 0
-			}
 			if w == 9 {
 				v.tickControls(time.Now())
 				return 0
@@ -712,10 +773,13 @@ func (v *viewer) run() error {
 			}
 		case 0x112:
 			if w&0xFFF0 == 0xF030 {
+				if v.minimized.Load() {
+					ucall("ShowWindow", hwnd, 9) // SW_RESTORE before (re)entering fullscreen.
+				}
 				v.setFullscreen(true)
 				return 0
 			}
-			if w&0xFFF0 == 0xF120 && v.fullscreen {
+			if w&0xFFF0 == 0xF120 && v.fullscreen && !v.minimized.Load() {
 				v.setFullscreen(false)
 				return 0
 			}
@@ -724,12 +788,25 @@ func (v *viewer) run() error {
 			return 0
 		case 0x14:
 			return 1
+		case 0x231: // WM_ENTERSIZEMOVE
+			v.interactiveMove = true
+			v.lastResizePaint = time.Time{}
+			return 0
+		case 0x232: // WM_EXITSIZEMOVE
+			v.interactiveMove = false
+			ucall("InvalidateRect", hwnd, 0, 0)
+			ucall("UpdateWindow", hwnd)
+			return 0
 		case 5:
 			v.setMinimized(w == 1) // SIZE_MINIMIZED; losing focus is not minimizing.
 			if w == 1 {
-				ucall("KillTimer", hwnd, 10)
+				v.mu.Lock()
+				v.cancelPaintRetryLocked()
+				v.mu.Unlock()
 			}
-			v.layoutHUD()
+			if v.hudVisible {
+				v.layoutHUD()
+			}
 			ucall("InvalidateRect", hwnd, 0, 0)
 			return 0
 		case 6:
@@ -789,6 +866,9 @@ func (v *viewer) run() error {
 			ucall("DestroyWindow", hwnd)
 			return 0
 		case 2:
+			v.mu.Lock()
+			v.cancelPaintRetryLocked()
+			v.mu.Unlock()
 			v.resetRemoteInput()
 			ucall("PostQuitMessage", 0)
 			return 0
@@ -819,7 +899,6 @@ func (v *viewer) run() error {
 	defer cleanupHUD()
 	ucall("SetTimer", hwnd, 9, 50, 0)
 	defer ucall("KillTimer", hwnd, 9)
-	defer ucall("KillTimer", hwnd, 10)
 	type hookKey struct {
 		VK, Scan, Flags, Time uint32
 		Extra                 uintptr
@@ -877,15 +956,34 @@ func (v *viewer) run() error {
 			v.renderer.close()
 		}
 		v.mu.Lock()
+		v.cancelPaintRetryLocked()
 		v.hwnd = 0
 		v.closed = true
 		v.mu.Unlock()
 	}()
 	var msg winMessage
+	var input winMessage
 	for {
 		ret, _, _ := ucall("GetMessageW", uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
 		if int32(ret) <= 0 {
 			break
+		}
+		// A stream of posted frame wakes normally wins over queued hardware
+		// input. Service a bounded batch before the expensive paint, outside
+		// the window procedure. Do not coalesce drag points or reorder buttons.
+		if msg.Message == 0x8001 && msg.HWnd == hwnd {
+			const removeInput = 1 | (0x407 << 16) // PM_REMOVE | PM_QS_INPUT
+			for i := 0; i < 8; i++ {
+				ok, _, _ := ucall("PeekMessageW", uintptr(unsafe.Pointer(&input)), 0, 0, 0, removeInput)
+				if ok == 0 {
+					break
+				}
+				if input.Message == 0x12 { // WM_QUIT
+					return nil
+				}
+				ucall("TranslateMessage", uintptr(unsafe.Pointer(&input)))
+				ucall("DispatchMessageW", uintptr(unsafe.Pointer(&input)))
+			}
 		}
 		ucall("TranslateMessage", uintptr(unsafe.Pointer(&msg)))
 		ucall("DispatchMessageW", uintptr(unsafe.Pointer(&msg)))

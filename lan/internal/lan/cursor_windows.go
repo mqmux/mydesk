@@ -124,11 +124,23 @@ func (s *hostSession) cursorLoop() {
 	lastKind := ""
 	lastVisible := false
 	lastSent := time.Time{}
+	paused := false
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
 		case now := <-ticker.C:
+			if next := s.videoPaused.Load(); next != paused {
+				paused = next
+				if paused {
+					ticker.Reset(250 * time.Millisecond)
+				} else {
+					ticker.Reset(33 * time.Millisecond)
+				}
+			}
+			if paused {
+				continue
+			}
 			ci := remoteCursorInfo{Size: uint32(unsafe.Sizeof(remoteCursorInfo{}))}
 			if ok, _, _ := ucall("GetCursorInfo", uintptr(unsafe.Pointer(&ci))); ok == 0 {
 				continue

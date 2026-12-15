@@ -17,6 +17,7 @@ import (
 // Native MF supports private shared GPU pictures and the original CPU
 // NV12/BGRA compatibility output. No MFT-owned surface is retained by the UI.
 var mfplat = syscall.NewLazyDLL("mfplat.dll")
+var mfProcs sync.Map
 var ole32 = syscall.NewLazyDLL("ole32.dll")
 
 var (
@@ -42,7 +43,7 @@ func mfFourCC(n uint32) guid { return guid{n, 0, 0x10, [8]byte{0x80, 0, 0, 0xaa,
 
 //go:uintptrescapes
 func mfCall(name string, args ...uintptr) (uintptr, error) {
-	p := mfplat.NewProc(name)
+	p := winProc(&mfProcs, mfplat, name)
 	if err := p.Find(); err != nil {
 		return 0, err
 	}
@@ -60,6 +61,9 @@ func mfError(op string, hr uintptr) error {
 //go:uintptrescapes
 func mfCOM(obj uintptr, slot int, args ...uintptr) error {
 	hr, _, _ := comCall(obj, slot, args...)
+	if int32(hr) >= 0 {
+		return nil
+	}
 	return mfError(fmt.Sprintf("MF method %d", slot), hr)
 }
 
@@ -109,6 +113,32 @@ type nativeDecoder struct {
 	onGPUFrame         func(*gpuDisplayFrame)
 }
 
+func (d *nativeDecoder) reusable(old, next message, f videoFrame) bool {
+	if !f.key || f.codec != codecH264 || old.Codec != codecH264 || next.Codec != codecH264 ||
+		old.Backend != next.Backend || next.FPS != d.fps || next.Width != d.width || next.Height != d.height ||
+		old.Left != next.Left || old.Top != next.Top || old.Monitor != next.Monitor || d.failure() != nil {
+		return false
+	}
+	d.timing.mu.Lock()
+	drained := d.timing.completed > 0 && d.timing.submitted == d.timing.completed
+	d.timing.mu.Unlock()
+	if !drained {
+		return false
+	}
+	var sps, pps, idr bool
+	for _, n := range annexBNALs(f.data) {
+		switch n[0] & 31 {
+		case 7:
+			sps = true
+		case 8:
+			pps = true
+		case 5:
+			idr = true
+		}
+	}
+	return sps && pps && idr
+}
+
 func (d *nativeDecoder) start(parent context.Context, onFrame func([]byte)) error {
 	if pixelNV12.size(d.width, d.height) == 0 || d.format.size(d.width, d.height) == 0 || d.width < 48 || d.height < 48 || d.width > 4096 || d.height > 2304 || d.fps < 1 || d.fps > maxFPS {
 		return errors.New("MF decoder: unsupported dimensions/FPS")
@@ -135,6 +165,11 @@ func (d *nativeDecoder) run(ready chan<- error) {
 	defer close(d.exited)
 	first := true
 	n, err := newMFTransform(d.width, d.height, d.fps, d.hardware)
+	if err == nil && d.onGPUFrame == nil && d.format == pixelNV12 {
+		// Write directly into the next leased viewer buffer. Each output
+		// sample gets a new lease, even if one input drains multiple samples.
+		n.nextNV12 = d.outputBuffer
+	}
 	if err == nil && d.onGPUFrame != nil {
 		if !d.hardware {
 			err = errors.New("GPU texture output requires hardware decoding")
@@ -166,18 +201,12 @@ func (d *nativeDecoder) run(ready chan<- error) {
 			return
 		case request := <-d.requests:
 			err := n.decode(request.data, func(nv12 []byte) error {
-				var b []byte
-				if d.buffer != nil {
-					b = d.buffer()
-				} else {
-					b = make([]byte, d.format.size(d.width, d.height))
-				}
-				if len(b) != d.format.size(d.width, d.height) {
-					return errors.New("MF decoder: invalid viewer buffer")
-				}
-				if d.format == pixelNV12 {
-					copy(b, nv12)
-				} else {
+				b := nv12
+				if d.format != pixelNV12 {
+					b = d.outputBuffer()
+					if len(b) != d.format.size(d.width, d.height) {
+						return errors.New("MF decoder: invalid viewer buffer")
+					}
 					b = nv12ToBGRA(b, nv12, d.width, d.height)
 				}
 				d.timing.complete(time.Now())
@@ -195,6 +224,13 @@ func (d *nativeDecoder) run(ready chan<- error) {
 			}
 		}
 	}
+}
+
+func (d *nativeDecoder) outputBuffer() []byte {
+	if d.buffer != nil {
+		return d.buffer()
+	}
+	return make([]byte, d.format.size(d.width, d.height))
 }
 
 func (d *nativeDecoder) setError(err error)      { d.errMu.Lock(); d.err = err; d.errMu.Unlock() }
@@ -242,6 +278,7 @@ type mfTransform struct {
 	info                       mfOutputInfo
 	frame                      uint64
 	nv12, packed               []byte
+	nextNV12                   func() []byte
 	color                      h264Color
 	converter                  nv12Normalizer
 	comStarted, mfStarted      bool
@@ -251,7 +288,7 @@ type mfTransform struct {
 }
 
 func newMFTransform(w, h, fps int, hardware bool) (_ *mfTransform, result error) {
-	n := &mfTransform{width: w, height: h, fps: fps, color: h264Color{matrix: 6}, nv12: make([]byte, pixelNV12.size(w, h))}
+	n := &mfTransform{width: w, height: h, fps: fps, color: h264Color{matrix: 6}}
 	defer func() {
 		if result != nil {
 			n.close()
@@ -524,13 +561,27 @@ func (n *mfTransform) drain(emit func([]byte) error) error {
 			n.emitGPU(frame)
 			continue
 		}
+		if n.nextNV12 != nil {
+			n.nv12 = n.nextNV12()
+			if len(n.nv12) != pixelNV12.size(n.width, n.height) {
+				releaseCOM(&out.Sample)
+				return errors.New("MF decoder: invalid NV12 viewer buffer")
+			}
+		} else if n.nv12 == nil {
+			// Only BGRA conversion needs a separate NV12 workspace.
+			n.nv12 = make([]byte, pixelNV12.size(n.width, n.height))
+		}
 		err := n.copyOutput(out.Sample)
 		releaseCOM(&out.Sample)
 		if err != nil {
 			return err
 		}
 		n.converter.normalize(n.nv12, n.width, n.height, n.color)
-		if err := emit(n.nv12); err != nil {
+		pixels := n.nv12
+		if n.nextNV12 != nil {
+			n.nv12 = nil // The viewer owns it until it returns it to the pool.
+		}
+		if err := emit(pixels); err != nil {
 			return err
 		}
 	}

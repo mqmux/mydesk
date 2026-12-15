@@ -4,6 +4,8 @@ package lan
 
 import "time"
 
+const pauseVideoFeature = "minimize-pause-v1"
+
 // Do not advertise warm-idle-v1 from the new controller: a 4.13 host uses it
 // to enable irregular update-driven capture, independently of minimize state.
 // A new host still accepts the old feature for an older controller's F7/UI.
@@ -18,7 +20,7 @@ func backgroundFeatureFor(features []string) string {
 }
 
 func controllerSessionFeatures() []string {
-	return []string{screenSwitchFeature, minimizeFeature, directoryFeature, repairResyncFeature}
+	return []string{screenSwitchFeature, minimizeFeature, directoryFeature, repairResyncFeature, pauseVideoFeature}
 }
 
 func (s *hostSession) videoKeepaliveLoop() {
@@ -40,8 +42,13 @@ func (s *hostSession) videoKeepaliveLoop() {
 			s.mu.Unlock()
 			if peer != nil {
 				// Empty authenticated datagram: no decoder work and no frame ID consumed.
-				// Frame advertises the last picture actually sent, not a queued picture.
-				b := s.tx.seal(fragment{kind: packetKeepalive, frame: s.lastSentFrame.Load()})
+				// During a negotiated pause the old reference chain and its
+				// retransmission cache are retired. No picture is outstanding.
+				frame := s.lastSentFrame.Load()
+				if s.videoPaused.Load() {
+					frame = 0
+				}
+				b := s.tx.seal(fragment{kind: packetKeepalive, frame: frame})
 				// sendFrames leaves a short socket-wide deadline behind. Refresh
 				// it even when there have been no pictures for several seconds.
 				s.writeAuxUDP(b, peer, true)
@@ -57,22 +64,78 @@ func (s *hostSession) setViewerMinimized(minimized bool) {
 	if !minimized {
 		s.refineResumes.Add(1)
 	}
-	// Wake the repair sampler on restore; no encoder restart or key request.
+	// The short-minimize path only wakes the repair sampler on restore.
 	select {
 	case s.refineWake <- struct{}{}:
 	default:
 	}
 }
 
+// The control reader serializes viewer-state messages. A pause invalidates
+// the old screen generation even if the desktop dimensions stay the same.
+// Releases are allowed, but clicks against the frozen image are not.
+func (s *hostSession) applyViewerState(m message) {
+	if !s.warmIdle || m.Minimized == nil {
+		return
+	}
+	pause := s.canPause && *m.Minimized && m.PauseVideo
+	if pause != s.videoPaused.Load() {
+		s.inputMu.Lock()
+		if pause {
+			s.videoPaused.Store(true)
+			if s.input != nil {
+				s.input.release()
+			}
+			s.configMu.Lock()
+			s.screenGeneration++
+			s.screenReady.Store(0)
+			s.configMu.Unlock()
+		}
+		// Publish the restart generation before waking a paused encoder.
+		// A stale wake racing a fast restore must not restart it twice.
+		s.recovery.change()
+		if !pause {
+			s.videoPaused.Store(false)
+		}
+		s.inputMu.Unlock()
+		if pause {
+			s.mu.Lock()
+			clear(s.cache)
+			s.cacheBytes = 0
+			s.mu.Unlock()
+		}
+		s.signalRestart()
+	}
+	s.setViewerMinimized(*m.Minimized)
+}
+
 func (s *controllerSession) setViewerMinimized(minimized bool) {
-	s.viewerMinimized.Store(minimized)
-	s.sendViewerState()
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	now := time.Now()
+	if s.viewerMinimized.Swap(minimized) != minimized {
+		s.minimizedAt = time.Time{}
+		if minimized {
+			s.minimizedAt = now
+		}
+	}
+	s.sendViewerStateLocked(now)
 }
 
 func (s *controllerSession) sendViewerState() {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	s.sendViewerStateLocked(time.Now())
+}
+
+// Reuse the existing once-per-second status heartbeat. Serialize it with
+// WM_SIZE so an older timed pause cannot overtake an immediate restore.
+func (s *controllerSession) sendViewerStateLocked(now time.Time) {
 	if backgroundFeatureFor(s.welcome.Features) != "" {
 		minimized := s.viewerMinimized.Load()
-		s.enqueue(message{Type: "viewer-state", Minimized: &minimized})
+		pause := minimized && s.pauseAfter > 0 && !s.minimizedAt.IsZero() &&
+			now.Sub(s.minimizedAt) >= s.pauseAfter && hasFeature(s.welcome.Features, pauseVideoFeature)
+		s.enqueue(message{Type: "viewer-state", Minimized: &minimized, PauseVideo: pause})
 	}
 }
 

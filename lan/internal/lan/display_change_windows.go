@@ -67,7 +67,7 @@ func (s *hostSession) applyRemoteInput(m message) error {
 	defer s.inputMu.Unlock()
 	if s.screenSwitch && m.Input.Kind != "reset" {
 		_, _, generation := s.screenConfig()
-		if m.ScreenGeneration != generation || s.screenReady.Load() != generation {
+		if s.videoPaused.Load() || m.ScreenGeneration != generation || s.screenReady.Load() != generation {
 			return nil
 		}
 	}
@@ -78,8 +78,8 @@ func (s *hostSession) applyRemoteInput(m message) error {
 		return errors.New("input state unavailable")
 	}
 	err := s.input.apply(m.Input)
-	if m.Input.Kind != "move" {
-		s.refineClear.Add(1)
+	if err == nil && (m.Input.Kind == "wheel" || m.Input.Kind == "move" && len(s.input.buttons) != 0) {
+		s.lastDragOrWheel.Store(time.Now().UnixNano())
 	}
 	return err
 }
@@ -100,7 +100,6 @@ func (s *hostSession) commitDisplay(next videoConfig, profile encoderProfile) ui
 	s.screenReady.Store(0)
 	s.bitrate.Store(int64(next.bitrate))
 	s.configMu.Unlock()
-	s.refineClear.Add(1)
 	s.requestRestart()
 	return generation
 }
